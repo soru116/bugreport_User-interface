@@ -12,9 +12,13 @@ polls the ticket until the stage finishes.
 from __future__ import annotations
 
 import argparse
+import itertools
 import json
 import mimetypes
 import os
+import re
+import shutil
+import subprocess
 import sys
 import threading
 import time
@@ -371,6 +375,9 @@ class WorkspaceApp:
         resumed = []
         for record in self.pipeline.store.list():
             key, status = record["key"], record.get("status")
+            options = record.get("run_options") or {}
+            automatic = bool(options.get("automatic"))
+            mode = {"automatic": automatic, "automatic_target": _automatic_target(options.get("automatic_target"))} if automatic else {}
             def running_drafts(rec: dict[str, Any]) -> list[dict[str, Any]]:
                 drafts = list((rec.get("commit_messages") or {}).values())
                 drafts.append(((rec.get("stages") or {}).get("patch") or {}).get("output", {}).get("commit_message") or {})
@@ -382,6 +389,14 @@ class WorkspaceApp:
                         item.update(status="failed", error="伺服器在產生提交訊息時停止，請重新產生。")
                 self.pipeline.store.update(key, stop_drafts)
             decision = (record.get("decisions") or {}).get("duplicate") or {}
+            if status == "running" and record.get("current_stage") == "patch" and automatic:
+                def resume_patch(rec: dict[str, Any]) -> None:  # an automatic run simply generates the patch again
+                    rec["status"], rec["current_stage"] = "processed", ""
+                    rec.setdefault("events", []).append({"at": time.strftime("%Y-%m-%dT%H:%M:%S%z"), "message": "伺服器重新啟動，以全自動模式重新產生補丁"})
+                self.pipeline.store.update(key, resume_patch)
+                self._submit(key, "patch", **mode)
+                resumed.append(key)
+                continue
             if status == "running" and record.get("current_stage") == "patch":
                 def stop_patch(rec: dict[str, Any]) -> None:  # the earlier steps were already finished
                     rec["status"], rec["current_stage"] = "processed", ""
@@ -396,15 +411,38 @@ class WorkspaceApp:
                 self.pipeline.store.update(key, reset)
                 status = "ready_to_continue"
             if status == "ready_to_continue":
-                self._submit(key, "after")
+                self._submit(key, "after", **mode)
                 resumed.append(key)
             elif status == "running":
-                self._submit(key, "full")
+                self._submit(key, "full", **mode)
                 resumed.append(key)
         if resumed:
             print(f"繼續處理上次未完成的 Ticket：{', '.join(resumed)}")
 
     def queue_info(self, key: str) -> dict[str, Any] | None:
+        """Where a ticket stands, the ETA of its current step and of the whole run (``total_eta_seconds``)."""
+
+        info = self._queue_position(key)
+        if info is not None:
+            info["total_eta_seconds"] = self._total_eta(key, info)
+        return info
+
+    def _total_eta(self, key: str, info: dict[str, Any]) -> int:
+        """``eta_seconds`` covers the step in ``info``; add the average time of the steps that follow it
+        for this job (an automatic run continues with patch generation, which includes the commit message)."""
+
+        with self._cv:
+            job = next((item for item in self._queue if item["key"] == key), None)
+            if job is None:
+                return int(info.get("eta_seconds") or 0)
+            steps = {"full": ["review", "priority_batch", "after"], "after": ["priority_batch", "after"]}.get(job["kind"], [job["kind"]])
+            if job["kind"] in {"full", "after"} and job.get("automatic") and job.get("automatic_target", "commit") != "localization":
+                steps = steps + ["patch"]
+            covered = info["phase"] if info.get("state") == "running" or job["kind"] != "after" else "after"
+            later = steps[steps.index(covered) + 1:] if covered in steps else []
+            return _coarse(float(info.get("eta_seconds") or 0) + sum(self._avg.get(step, 10.0) for step in later))
+
+    def _queue_position(self, key: str) -> dict[str, Any] | None:
         """Where a ticket stands in its worker's queue and a rough ETA from recent run times."""
 
         with self._cv:
@@ -487,6 +525,67 @@ class WorkspaceApp:
         result["config_removed"] = self.remove_project_from_config(project) if config and project else False
         return result
 
+    def add_project(self, name: str, repo_path: str, description: str = "", *, git_copy: bool = True) -> dict[str, Any]:
+        """Add one project to integration_config.json (a .bak copy is written first).
+
+        A folder that is not a git repository gets an optional git copy under the workspace store
+        (``project_repos/<name>``), because patch generation needs a git checkout; the original
+        folder is never modified."""
+
+        path = self.config.config_path
+        if not path or not Path(path).is_file():
+            raise ValueError("沒有使用設定檔啟動，無法新增專案。")
+        name = " ".join(str(name or "").split())
+        if not name or len(name) > 80 or name == self.NO_PROJECT:
+            raise ValueError("請填專案名稱（80 字以內）。")
+        if name in self.config.projects:
+            raise ValueError(f"專案「{name}」已經存在。")
+        typed = str(repo_path or "").strip().strip('"').strip("'")
+        source = Path(typed).expanduser() if typed else None
+        if source is None or not source.is_dir():
+            raise ValueError(f"找不到資料夾：{typed or '（空白）'}。請貼上完整路徑。")
+        source = source.resolve()
+        python_files = sum(1 for _ in itertools.islice(
+            (p for p in source.rglob("*.py") if ".git" not in p.parts), 5000))
+        is_git = (source / ".git").exists()
+        repo, copied = source, False
+        if not is_git and git_copy:
+            if shutil.which("git") is None:
+                raise ValueError("找不到 git，無法建立 git 副本；請先安裝 Git，或取消勾選「建立 git 副本」。")
+            slug = re.sub(r"[^A-Za-z0-9._-]+", "-", name).strip("-.") or "project"
+            dest = Path(self.config.store_dir).resolve() / "project_repos" / slug
+            if dest.exists():
+                raise ValueError(f"git 副本的位置已經有資料夾：{dest}。請換一個專案名稱，或先移走那個資料夾。")
+            shutil.copytree(source, dest, ignore=shutil.ignore_patterns(
+                ".git", "__pycache__", "*.pyc", ".pytest_cache", ".venv", "venv", "node_modules"))
+            steps = (["init", "-q"], ["config", "core.autocrlf", "false"], ["config", "core.eol", "lf"], ["add", "-A"],
+                     ["-c", "user.name=workspace", "-c", "user.email=workspace@example.invalid",
+                      "commit", "-q", "--allow-empty", "-m", f"Snapshot of {source.as_posix()}"])
+            for args in steps:
+                done = subprocess.run(["git", *args], cwd=str(dest), capture_output=True, text=True)
+                if done.returncode:
+                    shutil.rmtree(dest, ignore_errors=True)
+                    raise ValueError(f"建立 git 副本失敗（git {args[0]}）：{(done.stderr or done.stdout).strip()[:300]}")
+            repo, copied = dest, True
+        text = Path(path).read_text(encoding="utf-8")
+        data = json.loads(text)
+        projects = data.setdefault("projects", {})
+        if not isinstance(projects, dict):
+            raise ValueError("設定檔的 projects 不是物件格式，請手動新增。")
+        entry: dict[str, Any] = {"repo_path": repo.as_posix(),
+                                 "description": " ".join(str(description or "").split()) or f"新增自 {source.as_posix()}"}
+        if copied:
+            entry["source_path"] = source.as_posix()
+        Path(str(path) + ".bak").write_text(text, encoding="utf-8")
+        projects[name] = entry
+        Path(path).write_text(json.dumps(data, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+        self.maybe_reload_config()
+        if name not in self.config.projects:  # a ticket is running: the file is reloaded later, show it now
+            from integration.config import ProjectSettings
+            self.config.projects[name] = ProjectSettings(name=name, repo_path=repo, description=entry["description"])
+        return {"name": name, "repo_path": entry["repo_path"], "source_path": source.as_posix(),
+                "git_copy": copied, "is_git": is_git or copied, "python_files": python_files}
+
     def remove_project_from_config(self, project: str) -> bool:
         """Drop one entry from integration_config.json (a .bak copy is written first). The repository
         and any snapshots on disk are not touched."""
@@ -508,7 +607,15 @@ class WorkspaceApp:
 
     def start(self, key: str, *, automatic: bool = False, automatic_target: str = "commit") -> bool:
         self.maybe_reload_config()
-        return self._submit(key, "full", automatic=automatic, automatic_target=_automatic_target(automatic_target))
+        if self.busy(key):
+            return False
+        options = {"automatic": bool(automatic), "automatic_target": _automatic_target(automatic_target)}
+
+        def remember(rec: dict[str, Any]) -> None:  # so a server restart resumes the run in the same mode
+            rec["run_options"] = options
+
+        self.pipeline.store.update(key, remember)
+        return self._submit(key, "full", **options)
 
     def continue_after_duplicate(self, key: str) -> bool:
         self.maybe_reload_config()
@@ -835,6 +942,9 @@ class Handler(SimpleHTTPRequestHandler):
                     if state in result:
                         result[state].append(key)
                 return self._json(result)
+            if parts == ["api", "projects", "add"]:
+                return self._json(app.add_project(str(body.get("name") or ""), str(body.get("repo_path") or ""),
+                                                  str(body.get("description") or ""), git_copy=bool(body.get("git_copy", True))))
             if len(parts) == 4 and parts[:2] == ["api", "projects"] and parts[3] == "delete":
                 return self._json(app.delete_project(
                     parts[2], tickets=bool(body.get("tickets", True)), history=bool(body.get("history", False)), config=bool(body.get("config", False))

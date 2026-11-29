@@ -85,7 +85,9 @@ body {
 }
 h1, h2, h3, h4 { margin: 0; line-height: 1.3; }
 p { margin: 0; }
-code, pre, .mono { font-family: var(--font-mono); font-size: 13px; }
+/* No programming ligatures: show code exactly as written (">=" not "≥", "->" not "→"). */
+html { font-variant-ligatures: none; font-feature-settings: "liga" 0, "calt" 0, "dlig" 0; }
+code, pre, .mono { font-family: var(--font-mono); font-size: 13px; font-variant-ligatures: none; font-feature-settings: "liga" 0, "calt" 0, "dlig" 0; }
 button, input, select, textarea { font: inherit; color: inherit; }
 :focus-visible { outline: 3px solid var(--focus); outline-offset: 2px; }
 [hidden] { display: none !important; }
@@ -918,6 +920,7 @@ details.raw pre { background: var(--code-bg); padding: 12px 14px; border-radius:
 .table-wrap { overflow-x: auto; }
 .tag-patch { background: var(--primary-soft); color: var(--primary); }
 .tag-patch.is-resolved { background: var(--done-soft); color: var(--done); }
+.tag-patch.is-none { background: var(--gate-soft); color: var(--gate); }
 
 /* Keep one continuous visual path even when later steps are optional. */
 .track li:has(+ li[data-optional])::after { background: var(--line); }

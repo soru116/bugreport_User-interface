@@ -224,6 +224,29 @@ function post(path, body = {}) {
 /* ---------------------------------------------------------- operation mode */
 const MODE_KEY = "ticket-workspace-automation-mode";
 const PREFERENCES_KEY = "ticket-workspace-preferences";
+const LAST_TAB_KEY = "ticket-workspace-last-tab";
+const LAST_TAB_LIMIT = 300;
+
+/* The stage tab the user last picked for each ticket, so reopening a ticket shows the same tab. */
+function rememberedTab(key) {
+  try {
+    const tab = (JSON.parse(localStorage.getItem(LAST_TAB_KEY) || "{}")[key] || {}).tab;
+    return tab === "log" || STAGES.some(([k]) => k === tab) ? tab : "";
+  } catch { return ""; }
+}
+
+function rememberTab(key, tab) {
+  if (!key || !tab) return;
+  try {
+    const all = JSON.parse(localStorage.getItem(LAST_TAB_KEY) || "{}");
+    all[key] = { tab, at: Date.now() };
+    const keys = Object.keys(all);
+    if (keys.length > LAST_TAB_LIMIT) {
+      keys.sort((a, b) => (all[a].at || 0) - (all[b].at || 0)).slice(0, keys.length - LAST_TAB_LIMIT).forEach((k) => delete all[k]);
+    }
+    localStorage.setItem(LAST_TAB_KEY, JSON.stringify(all));
+  } catch { /* private browsing or full storage */ }
+}
 
 function applyPreferences(preferences = {}) {
   state.colorTheme = preferences.colorTheme === "dark" ? "dark" : "light";
@@ -426,14 +449,18 @@ function queueText(q, { short = false } = {}) {
   if (q.state === "running" && q.stopping) {
     return short ? (q.deleting ? "這一步結束後刪除" : "這一步結束後停止") : `正在執行目前這一步，暫時無法中途停止；完成後會${q.deleting ? "刪除這張 Ticket" : "停止"}（${fmtEta(q.eta_seconds)}）。`;
   }
+  const total = q.total_eta_seconds;
+  const more = total != null && total > (q.eta_seconds || 0);
   if (q.state === "running") {
     const what = QUEUE_PHASE[q.phase] || "處理";
-    return short ? `${what}，${fmtEta(q.eta_seconds)}` : `正在執行「${what}」，預計還要${fmtEta(q.eta_seconds)}，完成後會自動更新。`;
+    return short
+      ? `${what}，${more ? `整張${fmtEta(total)}` : fmtEta(q.eta_seconds)}`
+      : `正在執行「${what}」，這一步預計還要${fmtEta(q.eta_seconds)}${more ? `，整張跑完${fmtEta(total)}` : ""}，完成後會自動更新。`;
   }
   const next = QUEUE_PHASE[q.phase] || "處理";
   return short
-    ? `前面還有 ${q.ahead} 張，${fmtEta(q.eta_seconds)}`
-    : `排隊中：前面還有 ${q.ahead} 張，預計${fmtEta(q.eta_seconds)}後完成「${next}」。`;
+    ? `前面還有 ${q.ahead} 張，整張${fmtEta(more ? total : q.eta_seconds)}`
+    : `排隊中：前面還有 ${q.ahead} 張，預計${fmtEta(q.eta_seconds)}後完成「${next}」${more ? `，整張跑完${fmtEta(total)}` : ""}。`;
 }
 
 /* Search: every word must appear somewhere in the ticket's id, title, project, component, assignee, ... */
@@ -485,7 +512,9 @@ function tile(t, terms, showProject = false) {
     t.duplicate_of ? `<span class="tag">重複 ${markTerms(t.duplicate_of, terms)}</span>` : "",
     t.patch && t.patch.official_resolved === true ? `<span class="tag tag-patch is-resolved" title="這個補丁有 SWE-bench 官方測試通過紀錄">官方測試通過</span>`
       : t.patch && t.patch.patch_status === "generated" ? `<span class="tag tag-patch" title="已產生補丁，待人工審查">有補丁</span>`
-      : t.patch && t.patch.patch_status === "unverified_draft" ? `<span class="tag tag-patch" title="未驗證補丁草稿，必須人工測試">補丁草稿</span>` : "",
+      : t.patch && t.patch.patch_status === "unverified_draft" ? `<span class="tag tag-patch" title="未驗證補丁草稿，必須人工測試">補丁草稿</span>`
+      : t.patch && t.patch.status === "done" && t.patch.patch_status && t.patch.patch_status !== "generated"
+        ? `<span class="tag tag-patch is-none" title="已執行補丁生成，但沒有修正方案通過基本檢查">沒有補丁</span>` : "",
   ].join("");
   const picked = state.selecting && state.picked.has(t.key);
   return `<li class="tile ${state.selecting ? "is-selecting" : ""} ${picked ? "is-picked" : ""}" data-tone="${coverTone(t)}" data-key="${esc(t.key)}">
@@ -579,7 +608,7 @@ function renderInbox() {
     const review = state.tickets.filter((t) => bucket(t) === "review").length;
     $("#homeHead").innerHTML = terms.length
       ? `<h1 class="home-title">搜尋全部專案</h1>`
-      : `<h1 class="home-title">專案</h1><p class="home-sub">${folders.length} 個專案，共 ${state.tickets.length} 張 Ticket${review ? `，<b class="gate-text">${review} 張等你確認</b>` : ""}。點資料夾查看裡面的 Ticket。</p>`;
+      : `<h1 class="home-title">專案</h1><p class="home-sub">${folders.length} 個專案，共 ${state.tickets.length} 張 Ticket${review ? `，<b class="gate-text">${review} 張等你確認</b>` : ""}。點資料夾查看裡面的 Ticket。</p><p><button type="button" class="btn btn-quiet btn-small" data-add-project>＋ 新增專案</button></p>`;
     $("#folderGrid").innerHTML = folders.map(folderCard).join("");
     if (showFolders) return;
   } else {
@@ -632,7 +661,8 @@ async function loadTickets() {
   if (pill) {
     const running = (q.running || []).length;
     pill.hidden = !running && !q.waiting;
-    pill.innerHTML = `<i></i>${running ? `處理中 ${running} 張` : ""}${q.waiting ? `${running ? "，" : ""}排隊 ${q.waiting} 張` : ""}`;
+    const longest = Math.max(0, ...data.tickets.map((t) => (t.queue && (t.queue.total_eta_seconds ?? t.queue.eta_seconds)) || 0));
+    pill.innerHTML = `<i></i>${running ? `處理中 ${running} 張` : ""}${q.waiting ? `${running ? "，" : ""}排隊 ${q.waiting} 張` : ""}${longest ? `，全部完成${fmtEta(longest)}` : ""}`;
   }
   renderInbox();
   if (state.selected && !state.tickets.some((t) => t.key === state.selected)) {
@@ -756,6 +786,44 @@ async function deletePicked() {
   } catch (err) { toast(err.message); }
 }
 
+function openAddProject() {
+  const form = $("#addProjectForm");
+  form.reset();
+  $("#addProjectNote").textContent = "";
+  $("#addProjectConfirm").disabled = false;
+  $("#addProjectDialog").showModal();
+  form.elements.name.focus();
+}
+
+async function submitAddProject(event) {
+  event.preventDefault();
+  const form = event.target;
+  const body = {
+    name: form.elements.name.value.trim(),
+    repo_path: form.elements.repo_path.value.trim(),
+    description: form.elements.description.value.trim(),
+    git_copy: form.elements.git_copy.checked,
+  };
+  if (!body.name || !body.repo_path) { $("#addProjectNote").textContent = "請填專案名稱和程式碼資料夾。"; return; }
+  const button = $("#addProjectConfirm");
+  button.disabled = true;
+  $("#addProjectNote").textContent = body.git_copy ? "正在檢查資料夾；需要建立 git 副本時會花一點時間…" : "正在檢查資料夾…";
+  try {
+    const result = await post("/api/projects/add", body);
+    $("#addProjectDialog").close();
+    const notes = [
+      result.git_copy ? "已建立 git 副本，可以產生補丁" : result.is_git ? "" : "不是 git repository，補丁生成無法使用",
+      result.python_files === 0 ? "注意：資料夾裡沒有 .py 檔，錯誤定位找不到程式碼" : "",
+    ].filter(Boolean);
+    toast(`已新增專案「${result.name}」${notes.length ? `（${notes.join("；")}）` : ""}`);
+    await refresh();
+  } catch (err) {
+    $("#addProjectNote").textContent = err.message;
+  } finally {
+    button.disabled = false;
+  }
+}
+
 async function openDeleteProject() {
   const name = state.folder;
   if (name === null) return;
@@ -850,8 +918,9 @@ async function loadDetail(key, { reset = false, force = false } = {}) {
   state.detail = data;
   state.detailSignature = signature;
   if (reset || !previous || previous.key !== data.key) {
-    state.tabPinned = false;
-    state.tab = suggestedTab(data);
+    const remembered = rememberedTab(data.key); // the tab last picked for this ticket wins over the suggestion
+    state.tabPinned = Boolean(remembered);
+    state.tab = remembered || suggestedTab(data);
   } else if (!state.tabPinned) {
     state.tab = suggestedTab(data); // follow the flow until the user picks a tab
   }
@@ -882,6 +951,7 @@ function suggestedTab(r) {
 function selectTab(tab, { pinned = true } = {}) {
   state.tab = tab;
   state.tabPinned = pinned;
+  if (pinned && state.detail) rememberTab(state.detail.key, tab);
   renderDetail();
   $("#detail").scrollTop = 0;
   const panel = $("#tabPanel");
@@ -2012,6 +2082,7 @@ async function init() {
     if (e.target.closest("[data-clear-search]")) { setQuery(""); $("#search").focus(); return; }
     if (e.target.closest("[data-open-import]")) { openImport(); return; }
     if (e.target.closest("[data-delete-project]")) { openDeleteProject(); return; }
+    if (e.target.closest("[data-add-project]")) { openAddProject(); return; }
     if (e.target.closest("[data-select-mode]")) { setSelecting(!state.selecting); return; }
     if (state.selecting) {
       const picked = e.target.closest(".tile");
@@ -2089,6 +2160,8 @@ async function init() {
     if (target) target.focus();
   });
   $("#importButton").addEventListener("click", openImport);
+  $("#addProjectForm").addEventListener("submit", submitAddProject);
+  $$("[data-close-add-project]").forEach((b) => b.addEventListener("click", () => $("#addProjectDialog").close()));
   $("#settingsButton").addEventListener("click", openSettings);
   $("#settingsForm").addEventListener("submit", saveSettings);
   $("#testNotificationButton").addEventListener("click", sendTestNotification);

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 import time
 from typing import Any
 
@@ -116,6 +117,54 @@ def finalize_structured_ticket(merged: dict[str, Any], raw: dict[str, Any]) -> d
     return structured
 
 
+# --------------------------------------------------------------------------------------------------
+# bug_type guard.  ToJson's own rules reserve non_bug for WIP/PR/feature requests/doc fixes/
+# dependabot/refactors/test changes, but the 7B model sometimes returns non_bug for tickets that
+# carry a traceback.  This post-check runs after the model, never changes ToJson's prompt or code,
+# and records every change (model value, new value, evidence) in the stage output.
+
+_NON_BUG_MARKERS = re.compile(
+    r"^\s*\[?(wip|draft)\b|feature request|enhancement request|\benhancement\b|dependabot|\bbump\b"
+    r"|\brefactor|\bdocs?:|\btypo\b|there should be|it would be (nice|helpful|great|useful|good)"
+    r"|would be (nice|helpful|useful)|please add|\badd (a |an |the )?(option|parameter|flag|setting|support)",
+    re.IGNORECASE | re.MULTILINE,
+)
+_EXCEPTION = re.compile(r"Traceback \(most recent call last\)|\b[A-Za-z_][A-Za-z0-9_.]*(Error|Exception)\b")
+_BUG_WORDS = re.compile(
+    r"\b(bug|fails?|failed|failing|failure|broken|crash(es|ed)?|incorrect|wrong|regression|error)\b", re.IGNORECASE
+)
+
+
+def guard_bug_type(structured: dict[str, Any], raw: dict[str, Any]) -> dict[str, Any] | None:
+    """Re-check a model-produced ``non_bug``.  Returns the correction it applied, or None."""
+
+    if str(structured.get("bug_type") or "").strip().lower() != "non_bug":
+        return None
+    if str(raw.get("bug_type") or "").strip():  # the reporter set it explicitly: keep it
+        return None
+    title = raw_title(raw)
+    body = raw_bug_report(raw)
+    error = " ".join(str(structured.get(key) or "") for key in ("error_message", "logs"))
+    exception = _EXCEPTION.search(error) or _EXCEPTION.search(body)
+    if exception:
+        new, evidence = "crash", f"內容含有例外訊息「{exception.group(0)}」"
+    elif _NON_BUG_MARKERS.search(f"{title}\n{body}"):
+        return None
+    else:
+        words = _BUG_WORDS.search(f"{title}\n{body}")
+        if not words:
+            return None
+        new, evidence = "unknown", f"內容提到「{words.group(0)}」，但沒有 WIP／feature request 等非錯誤的跡象"
+    structured["bug_type"] = new
+    return {
+        "field": "bug_type",
+        "model_value": "non_bug",
+        "value": new,
+        "evidence": evidence,
+        "rule": "ToJson 規則只允許 WIP、PR、feature request、文件、依賴更新、重構、測試修改標為 non_bug",
+    }
+
+
 class ToJsonExtractor:
     """Calls ToJson's build_prompt -> call_ollama -> extract_json -> normalize_prediction."""
 
@@ -152,12 +201,13 @@ class ToJsonExtractor:
 
         if isinstance(raw.get("predicted_json"), dict):
             structured = finalize_structured_ticket({**raw["predicted_json"], **_explicit_fields(raw)}, raw)
+            corrections = [c for c in (guard_bug_type(structured, raw),) if c]
             return structured, stage_result(
                 stage="extraction",
                 status="done",
                 module=module_label,
                 implementation=self.implementation,
-                output={"structured_ticket": structured, "source": "imported predicted_json"},
+                output={"structured_ticket": structured, "source": "imported predicted_json", "field_corrections": corrections},
                 details={"note": "匯入資料已含 ToJson 產生的 predicted_json，直接沿用，未重新呼叫模型。"},
                 started=started,
             )
@@ -182,12 +232,13 @@ class ToJsonExtractor:
             return self._fallback(raw, started, f"無法呼叫 Ollama（{settings.model} @ {settings.ollama_url}）：{exc}")
 
         structured = finalize_structured_ticket({"predicted_json": predicted, **_explicit_fields(raw)}, raw)
+        corrections = [c for c in (guard_bug_type(structured, raw),) if c]
         return structured, stage_result(
             stage="extraction",
             status="done",
             module=module_label,
             implementation=self.implementation,
-            output={"structured_ticket": structured, "predicted_json": predicted},
+            output={"structured_ticket": structured, "predicted_json": predicted, "field_corrections": corrections},
             details={
                 "model": settings.model,
                 "prompt_mode": settings.prompt_mode,

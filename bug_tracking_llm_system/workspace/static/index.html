@@ -304,6 +304,26 @@
     </div>
   </dialog>
 
+  <dialog class="sheet sheet-narrow" id="addProjectDialog" aria-labelledby="addProjectTitle">
+    <form class="sheet-inner" id="addProjectForm" novalidate>
+      <header class="sheet-head">
+        <h2 id="addProjectTitle">新增專案</h2>
+        <button type="button" class="icon-btn" data-close-add-project aria-label="關閉">×</button>
+      </header>
+      <div class="form-grid">
+        <label class="field span-2">專案名稱<input name="name" required maxlength="80" placeholder="例如 demo/small-shop"></label>
+        <label class="field span-2">程式碼資料夾<input name="repo_path" required class="mono" placeholder="貼上完整路徑，例如 C:\Users\…\projects\small_shop\buggy"></label>
+        <label class="field span-2">說明<input name="description" placeholder="選填"></label>
+      </div>
+      <label class="check"><input type="checkbox" name="git_copy" checked><span>資料夾不是 git repository 時，在工作台資料夾裡建立一份 git 副本（補丁生成需要；原本的資料夾不會被修改）</span></label>
+      <p class="hint" id="addProjectNote" role="status"></p>
+      <footer class="sheet-foot">
+        <button type="button" class="btn btn-quiet" data-close-add-project>取消</button>
+        <button type="submit" class="btn btn-primary" id="addProjectConfirm">新增</button>
+      </footer>
+    </form>
+  </dialog>
+
   <div class="queue-pill" id="queuePill" role="status" hidden></div>
   <div class="toast" id="toast" role="status" hidden></div>
   <script src="app.js?v=20261123-1"></script>

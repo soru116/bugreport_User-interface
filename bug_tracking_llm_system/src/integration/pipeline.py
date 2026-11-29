@@ -145,6 +145,8 @@ class IntegratedPipeline:
             label = STAGE_LABELS[stage]
             status_text = {"done": "完成", "fallback": "完成（資料有限）", "skipped": "略過", "failed": "失敗"}.get(result["status"], result["status"])
             self._event(record, f"{label}：{status_text}")
+            for fix in (result.get("output") or {}).get("field_corrections") or []:
+                self._event(record, f"問題類型依抽取規則由 {fix.get('model_value')} 調整為 {fix.get('value')}（{fix.get('evidence')}）")
             if extra:
                 extra(record)
 
