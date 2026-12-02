@@ -224,6 +224,29 @@ function post(path, body = {}) {
 /* ---------------------------------------------------------- operation mode */
 const MODE_KEY = "ticket-workspace-automation-mode";
 const PREFERENCES_KEY = "ticket-workspace-preferences";
+const LAST_TAB_KEY = "ticket-workspace-last-tab";
+const LAST_TAB_LIMIT = 300;
+
+/* The stage tab the user last picked for each ticket, so reopening a ticket shows the same tab. */
+function rememberedTab(key) {
+  try {
+    const tab = (JSON.parse(localStorage.getItem(LAST_TAB_KEY) || "{}")[key] || {}).tab;
+    return tab === "log" || STAGES.some(([k]) => k === tab) ? tab : "";
+  } catch { return ""; }
+}
+
+function rememberTab(key, tab) {
+  if (!key || !tab) return;
+  try {
+    const all = JSON.parse(localStorage.getItem(LAST_TAB_KEY) || "{}");
+    all[key] = { tab, at: Date.now() };
+    const keys = Object.keys(all);
+    if (keys.length > LAST_TAB_LIMIT) {
+      keys.sort((a, b) => (all[a].at || 0) - (all[b].at || 0)).slice(0, keys.length - LAST_TAB_LIMIT).forEach((k) => delete all[k]);
+    }
+    localStorage.setItem(LAST_TAB_KEY, JSON.stringify(all));
+  } catch { /* private browsing or full storage */ }
+}
 
 function applyPreferences(preferences = {}) {
   state.colorTheme = preferences.colorTheme === "dark" ? "dark" : "light";
@@ -426,14 +449,18 @@ function queueText(q, { short = false } = {}) {
   if (q.state === "running" && q.stopping) {
     return short ? (q.deleting ? "這一步結束後刪除" : "這一步結束後停止") : `正在執行目前這一步，暫時無法中途停止；完成後會${q.deleting ? "刪除這張 Ticket" : "停止"}（${fmtEta(q.eta_seconds)}）。`;
   }
+  const total = q.total_eta_seconds;
+  const more = total != null && total > (q.eta_seconds || 0);
   if (q.state === "running") {
     const what = QUEUE_PHASE[q.phase] || "處理";
-    return short ? `${what}，${fmtEta(q.eta_seconds)}` : `正在執行「${what}」，預計還要${fmtEta(q.eta_seconds)}，完成後會自動更新。`;
+    return short
+      ? `${what}，${more ? `整張${fmtEta(total)}` : fmtEta(q.eta_seconds)}`
+      : `正在執行「${what}」，這一步預計還要${fmtEta(q.eta_seconds)}${more ? `，整張跑完${fmtEta(total)}` : ""}，完成後會自動更新。`;
   }
   const next = QUEUE_PHASE[q.phase] || "處理";
   return short
-    ? `前面還有 ${q.ahead} 張，${fmtEta(q.eta_seconds)}`
-    : `排隊中：前面還有 ${q.ahead} 張，預計${fmtEta(q.eta_seconds)}後完成「${next}」。`;
+    ? `前面還有 ${q.ahead} 張，整張${fmtEta(more ? total : q.eta_seconds)}`
+    : `排隊中：前面還有 ${q.ahead} 張，預計${fmtEta(q.eta_seconds)}後完成「${next}」${more ? `，整張跑完${fmtEta(total)}` : ""}。`;
 }
 
 /* Search: every word must appear somewhere in the ticket's id, title, project, component, assignee, ... */
@@ -485,7 +512,9 @@ function tile(t, terms, showProject = false) {
     t.duplicate_of ? `<span class="tag">重複 ${markTerms(t.duplicate_of, terms)}</span>` : "",
     t.patch && t.patch.official_resolved === true ? `<span class="tag tag-patch is-resolved" title="這個補丁有 SWE-bench 官方測試通過紀錄">官方測試通過</span>`
       : t.patch && t.patch.patch_status === "generated" ? `<span class="tag tag-patch" title="已產生補丁，待人工審查">有補丁</span>`
-      : t.patch && t.patch.patch_status === "unverified_draft" ? `<span class="tag tag-patch" title="未驗證補丁草稿，必須人工測試">補丁草稿</span>` : "",
+      : t.patch && t.patch.patch_status === "unverified_draft" ? `<span class="tag tag-patch" title="未驗證補丁草稿，必須人工測試">補丁草稿</span>`
+      : t.patch && t.patch.status === "done" && t.patch.patch_status && t.patch.patch_status !== "generated"
+        ? `<span class="tag tag-patch is-none" title="已執行補丁生成，但沒有修正方案通過基本檢查">沒有補丁</span>` : "",
   ].join("");
   const picked = state.selecting && state.picked.has(t.key);
   return `<li class="tile ${state.selecting ? "is-selecting" : ""} ${picked ? "is-picked" : ""}" data-tone="${coverTone(t)}" data-key="${esc(t.key)}">
@@ -579,7 +608,7 @@ function renderInbox() {
     const review = state.tickets.filter((t) => bucket(t) === "review").length;
     $("#homeHead").innerHTML = terms.length
       ? `<h1 class="home-title">搜尋全部專案</h1>`
-      : `<h1 class="home-title">專案</h1><p class="home-sub">${folders.length} 個專案，共 ${state.tickets.length} 張 Ticket${review ? `，<b class="gate-text">${review} 張等你確認</b>` : ""}。點資料夾查看裡面的 Ticket。</p>`;
+      : `<h1 class="home-title">專案</h1><p class="home-sub">${folders.length} 個專案，共 ${state.tickets.length} 張 Ticket${review ? `，<b class="gate-text">${review} 張等你確認</b>` : ""}。點資料夾查看裡面的 Ticket。</p><p><button type="button" class="btn btn-quiet btn-small" data-add-project>＋ 新增專案</button></p>`;
     $("#folderGrid").innerHTML = folders.map(folderCard).join("");
     if (showFolders) return;
   } else {
@@ -632,7 +661,8 @@ async function loadTickets() {
   if (pill) {
     const running = (q.running || []).length;
     pill.hidden = !running && !q.waiting;
-    pill.innerHTML = `<i></i>${running ? `處理中 ${running} 張` : ""}${q.waiting ? `${running ? "，" : ""}排隊 ${q.waiting} 張` : ""}`;
+    const longest = Math.max(0, ...data.tickets.map((t) => (t.queue && (t.queue.total_eta_seconds ?? t.queue.eta_seconds)) || 0));
+    pill.innerHTML = `<i></i>${running ? `處理中 ${running} 張` : ""}${q.waiting ? `${running ? "，" : ""}排隊 ${q.waiting} 張` : ""}${longest ? `，全部完成${fmtEta(longest)}` : ""}`;
   }
   renderInbox();
   if (state.selected && !state.tickets.some((t) => t.key === state.selected)) {
@@ -756,6 +786,44 @@ async function deletePicked() {
   } catch (err) { toast(err.message); }
 }
 
+function openAddProject() {
+  const form = $("#addProjectForm");
+  form.reset();
+  $("#addProjectNote").textContent = "";
+  $("#addProjectConfirm").disabled = false;
+  $("#addProjectDialog").showModal();
+  form.elements.name.focus();
+}
+
+async function submitAddProject(event) {
+  event.preventDefault();
+  const form = event.target;
+  const body = {
+    name: form.elements.name.value.trim(),
+    repo_path: form.elements.repo_path.value.trim(),
+    description: form.elements.description.value.trim(),
+    git_copy: form.elements.git_copy.checked,
+  };
+  if (!body.name || !body.repo_path) { $("#addProjectNote").textContent = "請填專案名稱和程式碼資料夾。"; return; }
+  const button = $("#addProjectConfirm");
+  button.disabled = true;
+  $("#addProjectNote").textContent = body.git_copy ? "正在檢查資料夾；需要建立 git 副本時會花一點時間…" : "正在檢查資料夾…";
+  try {
+    const result = await post("/api/projects/add", body);
+    $("#addProjectDialog").close();
+    const notes = [
+      result.git_copy ? "已建立 git 副本，可以產生補丁" : result.is_git ? "" : "不是 git repository，補丁生成無法使用",
+      result.python_files === 0 ? "注意：資料夾裡沒有 .py 檔，錯誤定位找不到程式碼" : "",
+    ].filter(Boolean);
+    toast(`已新增專案「${result.name}」${notes.length ? `（${notes.join("；")}）` : ""}`);
+    await refresh();
+  } catch (err) {
+    $("#addProjectNote").textContent = err.message;
+  } finally {
+    button.disabled = false;
+  }
+}
+
 async function openDeleteProject() {
   const name = state.folder;
   if (name === null) return;
@@ -850,8 +918,9 @@ async function loadDetail(key, { reset = false, force = false } = {}) {
   state.detail = data;
   state.detailSignature = signature;
   if (reset || !previous || previous.key !== data.key) {
-    state.tabPinned = false;
-    state.tab = suggestedTab(data);
+    const remembered = rememberedTab(data.key); // the tab last picked for this ticket wins over the suggestion
+    state.tabPinned = Boolean(remembered);
+    state.tab = remembered || suggestedTab(data);
   } else if (!state.tabPinned) {
     state.tab = suggestedTab(data); // follow the flow until the user picks a tab
   }
@@ -882,6 +951,7 @@ function suggestedTab(r) {
 function selectTab(tab, { pinned = true } = {}) {
   state.tab = tab;
   state.tabPinned = pinned;
+  if (pinned && state.detail) rememberTab(state.detail.key, tab);
   renderDetail();
   $("#detail").scrollTop = 0;
   const panel = $("#tabPanel");
@@ -1377,17 +1447,24 @@ function renderLocalization(r, o, projectOptions) {
   if (!o.ranked_symbols) return r.busy ? "" : locControls(r, projectOptions);
   const summary = o.summary || {};
   const level = { high: "高", medium: "中", low: "低" }[o.confidence_level] || o.confidence_level || "—";
-  const symbols = (o.ranked_symbols || []).map((s) => {
+  const selectedIndex = Number.isInteger(o.selected_symbol_index) ? o.selected_symbol_index : 0;
+  const canChooseCandidate = state.automationMode !== "automatic";
+  const symbols = (o.ranked_symbols || []).map((s, index) => {
     const lines = String(s.code || "").split("\n").map((line) => `<span>${esc(line)}</span>`).join("");
     const why = String(s.reason || "").toLowerCase();
     const reason = why.includes("stack") ? "符合錯誤紀錄中的檔案或行號"
       : why.includes("identifier") ? "符合回報中的函式或類別名稱"
       : "與回報內容及程式碼線索相符";
-    return `<li><details class="symbol" ${s.rank === 1 ? "open" : ""}><summary>
+    const selection = index === selectedIndex
+      ? `<span class="loc-choice"><span class="chip chip-done">${o.selection_method === "manual" ? "人工選用" : "系統首選"}</span></span>`
+      : canChooseCandidate
+        ? `<span class="loc-choice"><button type="button" class="btn btn-quiet btn-small" data-action="select-localization" data-candidate-index="${index}" ${r.busy ? "disabled" : ""}>選用此定位</button></span>`
+        : "";
+    return `<li><details class="symbol" ${index === selectedIndex ? "open" : ""}><summary>
         <span class="rank">${s.rank}</span>
         <span class="path">${esc(s.file_path)} <b>${esc(s.symbol_qualified_name || "")}</b></span>
         <span class="lines">第 ${s.start_line}–${s.end_line} 行，分數 ${num(s.score)}</span>
-        <span class="why">${esc(reason)}</span></summary>
+        <span class="why">${esc(reason)}</span>${selection}</summary>
         <pre class="code" style="--start:${Math.max(0, (s.start_line || 1) - 1)}">${lines}</pre></details></li>`;
   }).join("");
   return `<div class="loc-summary">
@@ -1461,10 +1538,28 @@ function patchReason(reason) {
 const PATCH_TEXTS = new Map();
 const COMMIT_TEXTS = new Map();
 
-function commitEvidenceNote(commit) {
+/* Only SWE-bench tickets have official tests; other projects (self-built or user-added) never will. */
+function hasOfficialTests(r) {
+  const o = (((r.stages || {}).patch || {}).output) || {};
+  if (o.official || o.experiment) return true;
+  const id = String(r.ticket_id || (r.raw || {}).ticket_id || "");
+  return /^[\w.-]+__[\w.-]+-\d+(-\d+)?$/.test(id);
+}
+
+const NO_TEST_NOTE = "此補丁尚未經過測試驗證，提交訊息只描述程式變更；合併前請執行專案的測試。";
+
+function commitEvidenceNote(r, commit) {
+  if (!hasOfficialTests(r)) return NO_TEST_NOTE;
   const evidence = commit.test_evidence || {};
-  if (evidence.official_swebench_harness === "resolved") return "已有 SWE-bench 官方測試通過紀錄，因此提交訊息包含驗證資訊。";
-  if (evidence.official_swebench_harness === "unresolved") return "SWE-bench 官方測試未通過，因此提交訊息只描述程式變更。";
+  const recorded = evidence.official_swebench_harness;
+  // The verdict on the patch tab is looked up live; the commit message keeps what was known when it was made.
+  const live = ((((r.stages || {}).patch || {}).output) || {}).official;
+  if (live && live.official_resolved === true) {
+    return recorded === "resolved"
+      ? "已有 SWE-bench 官方測試通過紀錄，因此提交訊息包含驗證資訊。"
+      : "這個補丁已通過 SWE-bench 官方測試；提交訊息是在取得測試紀錄前產生的，可按「重新產生提交訊息」加入驗證資訊。";
+  }
+  if ((live && live.official_resolved === false) || recorded === "unresolved") return "SWE-bench 官方測試未通過，因此提交訊息只描述程式變更。";
   return "尚未執行官方測試，因此提交訊息只描述程式變更。";
 }
 
@@ -1483,7 +1578,7 @@ function commitMessageBox(r, commit, source) {
   return `<div class="commit-box"><div class="commit-head"><b>提交訊息</b>
       <span class="patch-tools"><button type="button" class="btn btn-primary btn-small" data-copy-commit="${id}">複製提交訊息</button>${commitRegenerate(r, source)}</span></div>
     <pre class="commit-msg">${esc(text)}</pre>
-    <p class="hint">${esc(commitEvidenceNote(commit))} 此內容依 Ticket 與補丁自動產生，提交前請人工審查；工作台不會自動提交變更。</p></div>`;
+    <p class="hint">${esc(commitEvidenceNote(r, commit))} 此內容依 Ticket 與補丁自動產生，提交前請人工審查；工作台不會自動提交變更。</p></div>`;
 }
 
 function renderCommitStage(r, n) {
@@ -1625,10 +1720,18 @@ function renderPatchStage(r, n) {
     const warnings = patchWarnings.length ? `<ul class="warn-list">${patchWarnings.map((w) => `<li>${esc(publicStageMessage("patch", w, "部分檢查尚未完成，請在合併前人工審查。"))}</li>`).join("")}</ul>` : "";
     const target = o.bug_location || {};
     const generated = (o.candidates || []).filter((c) => c.status === "generated").length;
+    const canChooseCandidate = state.automationMode !== "automatic";
     const candRows = (o.candidates || []).map((c, index) => `<tr class="${c.candidate_id === o.selected_candidate_id ? "is-selected" : ""}">
         <td>${index + 1}</td>
         <td>${c.status === "generated" ? (c.candidate_id === o.selected_candidate_id ? "<b>已選用</b>" : "基本檢查通過") : "未通過檢查"}</td>
-        <td>${esc(patchReason(c.reason)) || (c.modified_files || []).map(esc).join("、")}</td></tr>`).join("");
+        <td>${esc(patchReason(c.reason)) || (c.modified_files || []).map(esc).join("、")}</td>
+        <td>${c.candidate_id === o.selected_candidate_id
+          ? "目前選用"
+          : c.status !== "generated" || !c.patch
+            ? "—"
+            : canChooseCandidate
+              ? `<button type="button" class="btn btn-quiet btn-small" data-action="select-patch" data-candidate-id="${esc(c.candidate_id)}" ${r.busy ? "disabled" : ""}>選用此補丁</button>`
+              : "由系統自動選擇"}</td></tr>`).join("");
     const summary = `<div class="loc-summary">
         <span>結果 <span class="chip ${chipCls}">${esc(PATCH_TAB_TEXT[tabState] || tabState)}</span></span>
         <span>改寫目標 <b class="mono">${esc(target.file || "—")}</b> <b>${esc(target.function || "")}</b>${o.target_rank ? `（定位第 ${esc(o.target_rank)} 名${o.target_fallback_used ? "，前面的候選不能改寫" : ""}）` : ""}</span>
@@ -1641,13 +1744,13 @@ function renderPatchStage(r, n) {
       ? "這份草稿已通過語法與套用檢查，提交訊息草稿在第 7 步；合併前仍須執行功能與回歸測試。"
       : "提交訊息草稿在第 7 步「提交訊息」。";
     const diff = hasPatch
-      ? `${officialBox(o.official)}<div class="patch-head"><h4 class="sub-head">${patchTitle} <span class="hint">修改 ${(o.modified_files || []).map(esc).join("、")}</span></h4>${patchTools(o.patch, diffFileName(r), "current")}</div>${diffHtml(o.patch)}<p class="hint">${patchNote}</p>`
+      ? `${hasOfficialTests(r) ? officialBox(o.official) : ""}<div class="patch-head"><h4 class="sub-head">${patchTitle} <span class="hint">修改 ${(o.modified_files || []).map(esc).join("、")}</span></h4>${patchTools(o.patch, diffFileName(r), "current")}</div>${diffHtml(o.patch)}<p class="hint">${patchNote}</p>`
       : `<p class="loc-note">${esc(o.explanation || "沒有候選通過檢查，所以沒有補丁。")}</p>`;
     const others = (o.candidates || []).filter((c) => c.status === "generated" && c.patch && c.candidate_id !== o.selected_candidate_id)
       .map((c, index) => `<details class="raw"><summary>其他可用方案 ${index + 1}（改動範圍較大）</summary>${patchTools(c.patch, diffFileName(r, `-candidate${c.candidate_id}`), `candidate-${c.candidate_id}`)}${diffHtml(c.patch)}</details>`).join("");
     content = `${warnings}${summary}${diff}
       <h4 class="sub-head">修正方案檢查結果</h4>
-      <div class="table-wrap"><table class="cand-table"><thead><tr><th>#</th><th>結果</th><th>原因／修改的檔案</th></tr></thead><tbody>${candRows}</tbody></table></div>${others}
+      <div class="table-wrap"><table class="cand-table"><thead><tr><th>#</th><th>結果</th><th>原因／修改的檔案</th><th>操作</th></tr></thead><tbody>${candRows}</tbody></table></div>${others}
       <div class="loc-controls">${button(true)}<a class="btn btn-quiet btn-small" href="/api/tickets/${encodeURIComponent(r.key)}/artifact/patch_result.json">下載完整結果 JSON</a></div>`;
   }
   const foot = s !== "running" ? `<div class="stage-foot"><span>${esc(STAGE_PURPOSE.patch)}</span></div>` : "";
@@ -1742,6 +1845,19 @@ async function onDetailClick(event) {
         await post(`${path}/commit-message`, { source: btn.dataset.source });
         toast("已開始產生提交訊息草稿");
         break;
+      case "select-patch":
+        if (!confirm(`確定要將修正方案 ${btn.dataset.candidateId} 設為主要補丁？提交訊息也會依此補丁重新產生。`)) { btn.disabled = false; return; }
+        await post(`${path}/select-patch`, { candidate_id: btn.dataset.candidateId });
+        state.tab = "patch";
+        toast(`已選用修正方案 ${btn.dataset.candidateId}，正在重新產生提交訊息`);
+        break;
+      case "select-localization":
+        event.preventDefault();
+        if (!confirm("確定要選用這個錯誤定位？如果已有補丁，舊補丁與提交訊息會被清除。")) { btn.disabled = false; return; }
+        await post(`${path}/select-localization`, { candidate_index: Number(btn.dataset.candidateIndex) });
+        state.tab = "localization";
+        toast("已改選錯誤定位，請依新位置重新產生補丁");
+        break;
       case "patch":
         if (btn.dataset.again && !confirm("重新產生可能得到不同結果，且會取代目前的補丁。確定嗎？")) { btn.disabled = false; return; }
         await post(`${path}/patch`);
@@ -1815,16 +1931,17 @@ function recordsFromText(text, name) {
 }
 
 function importProjectOptions(history) {
-  const select = $("#importProject");
-  if (select.dataset.history === String(history) && select.options.length) return;
-  const previous = select.dataset.history ? select.value : null;
+  const input = $("#importProject");
+  const list = $("#importProjectOptions");
+  if (input.dataset.history === String(history) && list.children.length) return;
+  const previous = input.dataset.history ? input.value : null;
   const preferred = previous ?? (state.folder && state.folder !== NO_PROJECT ? state.folder : state.folder === NO_PROJECT ? "" : state.defaultProject);
   const none = history ? "不指定（和所有專案的 Ticket 比對）" : state.projects.length ? "不指定專案（略過錯誤定位）" : "（設定檔沒有專案，將略過錯誤定位）";
   const options = state.projects.map((p) => [p.project, p.project]);
-  if (history || !state.projects.length || preferred === "") options.push(["", none]);
-  select.innerHTML = options.map(([value, label]) => `<option value="${esc(value)}">${esc(label)}</option>`).join("");
-  select.value = options.some(([value]) => value === preferred) ? preferred : options[0][0];
-  select.dataset.history = String(history);
+  list.innerHTML = options.map(([value, label]) => `<option value="${esc(value)}">${esc(label)}</option>`).join("");
+  input.value = preferred || "";
+  input.placeholder = `${none}；也可輸入新專案名稱`;
+  input.dataset.history = String(history);
 }
 
 // The project dropdown only applies to tickets that do not name a project
@@ -1984,6 +2101,7 @@ async function init() {
     if (e.target.closest("[data-clear-search]")) { setQuery(""); $("#search").focus(); return; }
     if (e.target.closest("[data-open-import]")) { openImport(); return; }
     if (e.target.closest("[data-delete-project]")) { openDeleteProject(); return; }
+    if (e.target.closest("[data-add-project]")) { openAddProject(); return; }
     if (e.target.closest("[data-select-mode]")) { setSelecting(!state.selecting); return; }
     if (state.selecting) {
       const picked = e.target.closest(".tile");
@@ -2061,6 +2179,8 @@ async function init() {
     if (target) target.focus();
   });
   $("#importButton").addEventListener("click", openImport);
+  $("#addProjectForm").addEventListener("submit", submitAddProject);
+  $$("[data-close-add-project]").forEach((b) => b.addEventListener("click", () => $("#addProjectDialog").close()));
   $("#settingsButton").addEventListener("click", openSettings);
   $("#settingsForm").addEventListener("submit", saveSettings);
   $("#testNotificationButton").addEventListener("click", sendTestNotification);
