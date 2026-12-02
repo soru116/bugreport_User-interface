@@ -1538,10 +1538,28 @@ function patchReason(reason) {
 const PATCH_TEXTS = new Map();
 const COMMIT_TEXTS = new Map();
 
-function commitEvidenceNote(commit) {
+/* Only SWE-bench tickets have official tests; other projects (self-built or user-added) never will. */
+function hasOfficialTests(r) {
+  const o = (((r.stages || {}).patch || {}).output) || {};
+  if (o.official || o.experiment) return true;
+  const id = String(r.ticket_id || (r.raw || {}).ticket_id || "");
+  return /^[\w.-]+__[\w.-]+-\d+(-\d+)?$/.test(id);
+}
+
+const NO_TEST_NOTE = "此補丁尚未經過測試驗證，提交訊息只描述程式變更；合併前請執行專案的測試。";
+
+function commitEvidenceNote(r, commit) {
+  if (!hasOfficialTests(r)) return NO_TEST_NOTE;
   const evidence = commit.test_evidence || {};
-  if (evidence.official_swebench_harness === "resolved") return "已有 SWE-bench 官方測試通過紀錄，因此提交訊息包含驗證資訊。";
-  if (evidence.official_swebench_harness === "unresolved") return "SWE-bench 官方測試未通過，因此提交訊息只描述程式變更。";
+  const recorded = evidence.official_swebench_harness;
+  // The verdict on the patch tab is looked up live; the commit message keeps what was known when it was made.
+  const live = ((((r.stages || {}).patch || {}).output) || {}).official;
+  if (live && live.official_resolved === true) {
+    return recorded === "resolved"
+      ? "已有 SWE-bench 官方測試通過紀錄，因此提交訊息包含驗證資訊。"
+      : "這個補丁已通過 SWE-bench 官方測試；提交訊息是在取得測試紀錄前產生的，可按「重新產生提交訊息」加入驗證資訊。";
+  }
+  if ((live && live.official_resolved === false) || recorded === "unresolved") return "SWE-bench 官方測試未通過，因此提交訊息只描述程式變更。";
   return "尚未執行官方測試，因此提交訊息只描述程式變更。";
 }
 
@@ -1560,7 +1578,7 @@ function commitMessageBox(r, commit, source) {
   return `<div class="commit-box"><div class="commit-head"><b>提交訊息</b>
       <span class="patch-tools"><button type="button" class="btn btn-primary btn-small" data-copy-commit="${id}">複製提交訊息</button>${commitRegenerate(r, source)}</span></div>
     <pre class="commit-msg">${esc(text)}</pre>
-    <p class="hint">${esc(commitEvidenceNote(commit))} 此內容依 Ticket 與補丁自動產生，提交前請人工審查；工作台不會自動提交變更。</p></div>`;
+    <p class="hint">${esc(commitEvidenceNote(r, commit))} 此內容依 Ticket 與補丁自動產生，提交前請人工審查；工作台不會自動提交變更。</p></div>`;
 }
 
 function renderCommitStage(r, n) {
@@ -1726,7 +1744,7 @@ function renderPatchStage(r, n) {
       ? "這份草稿已通過語法與套用檢查，提交訊息草稿在第 7 步；合併前仍須執行功能與回歸測試。"
       : "提交訊息草稿在第 7 步「提交訊息」。";
     const diff = hasPatch
-      ? `${officialBox(o.official)}<div class="patch-head"><h4 class="sub-head">${patchTitle} <span class="hint">修改 ${(o.modified_files || []).map(esc).join("、")}</span></h4>${patchTools(o.patch, diffFileName(r), "current")}</div>${diffHtml(o.patch)}<p class="hint">${patchNote}</p>`
+      ? `${hasOfficialTests(r) ? officialBox(o.official) : ""}<div class="patch-head"><h4 class="sub-head">${patchTitle} <span class="hint">修改 ${(o.modified_files || []).map(esc).join("、")}</span></h4>${patchTools(o.patch, diffFileName(r), "current")}</div>${diffHtml(o.patch)}<p class="hint">${patchNote}</p>`
       : `<p class="loc-note">${esc(o.explanation || "沒有候選通過檢查，所以沒有補丁。")}</p>`;
     const others = (o.candidates || []).filter((c) => c.status === "generated" && c.patch && c.candidate_id !== o.selected_candidate_id)
       .map((c, index) => `<details class="raw"><summary>其他可用方案 ${index + 1}（改動範圍較大）</summary>${patchTools(c.patch, diffFileName(r, `-candidate${c.candidate_id}`), `candidate-${c.candidate_id}`)}${diffHtml(c.patch)}</details>`).join("");
